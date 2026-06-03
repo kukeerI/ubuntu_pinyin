@@ -5,18 +5,18 @@
 #include <fcitx/text.h>
 #include <fcitx/userinterfacemanager.h>
 #include <fcitx/inputmethodentry.h>
+#include <cctype>
 
 using namespace fcitx;
 
 SmartPinyinEngine::SmartPinyinEngine(Instance* instance)
-    : InputMethodEngine(instance), instance_(instance), engine_(nullptr), composing_(false) {
-    engine_ = pinyin_engine_create();
+    : InputMethodEngine(instance), instance_(instance), composing_(false) {
+    // Initialize the global engine singleton
+    engine_init();
 }
 
 SmartPinyinEngine::~SmartPinyinEngine() {
-    if (engine_) {
-        pinyin_engine_destroy(engine_);
-    }
+    // No need to destroy - using global singleton
 }
 
 void SmartPinyinEngine::activate(const InputMethodEntry&) {
@@ -39,7 +39,7 @@ void SmartPinyinEngine::keyEvent(const KeyEvent& keyEvent) {
 
     if (key.sym() == FcitxKey_BackSpace) {
         if (composing_) {
-            pinyin_engine_process_key(engine_, 0, 1);
+            engine_backspace();
             updateUI();
             keyEvent.accept();
         }
@@ -48,7 +48,7 @@ void SmartPinyinEngine::keyEvent(const KeyEvent& keyEvent) {
 
     if (key.sym() == FcitxKey_space) {
         if (composing_ && !candidates_.empty()) {
-            commitString(candidates_[0]);
+            commitString(0);  // 直接传递索引
             keyEvent.accept();
         }
         return;
@@ -58,7 +58,7 @@ void SmartPinyinEngine::keyEvent(const KeyEvent& keyEvent) {
         if (composing_) {
             int index = key.sym() - FcitxKey_1;
             if (index < static_cast<int>(candidates_.size())) {
-                commitString(candidates_[index]);
+                commitString(index);  // 直接传递索引
                 keyEvent.accept();
             }
         }
@@ -75,9 +75,9 @@ void SmartPinyinEngine::keyEvent(const KeyEvent& keyEvent) {
 
     char ch = static_cast<char>(key.sym());
     if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
-        int count = pinyin_engine_process_key(engine_, tolower(ch), 0);
+        int intercepted = engine_process_key(static_cast<unsigned int>(tolower(ch)), 0);
         
-        if (count > 0) {
+        if (intercepted != 0) {
             composing_ = true;
             updateUI();
             keyEvent.accept();
@@ -86,7 +86,7 @@ void SmartPinyinEngine::keyEvent(const KeyEvent& keyEvent) {
 }
 
 void SmartPinyinEngine::reset(const InputMethodEntry&) {
-    pinyin_engine_reset(engine_);
+    engine_reset();
     candidates_.clear();
     preedit_.clear();
     composing_ = false;
@@ -104,33 +104,33 @@ void SmartPinyinEngine::updateUI() {
 
     candidates_.clear();
     
-    char* preedit_str = nullptr;
-    int preedit_len = pinyin_engine_get_preedit(engine_, &preedit_str);
-    if (preedit_len > 0 && preedit_str) {
+    // Get preedit text
+    char* preedit_str = engine_get_preedit();
+    if (preedit_str) {
         preedit_ = std::string(preedit_str);
-        pinyin_engine_free_string(preedit_str);
+        engine_free_string(preedit_str);
     } else {
         preedit_ = "";
     }
 
-    for (int i = 0; i < 9; ++i) {
-        char* candidate_str = nullptr;
-        int len = pinyin_engine_get_candidate(engine_, i, &candidate_str);
-        
-        if (len > 0 && candidate_str) {
+    // Get candidates
+    int count = engine_get_candidate_count();
+    for (int i = 0; i < count && i < 9; ++i) {
+        char* candidate_str = engine_get_candidate(i);
+        if (candidate_str) {
             candidates_.push_back(std::string(candidate_str));
-            pinyin_engine_free_string(candidate_str);
-        } else {
-            break;
+            engine_free_string(candidate_str);
         }
     }
 
+    // Update preedit UI
     Text preeditText;
     if (!preedit_.empty()) {
         preeditText.append(preedit_, FcitxColor::Highlight);
     }
     inputContext->updatePreedit(preeditText);
 
+    // Update candidate list UI
     if (!candidates_.empty()) {
         auto candidateList = std::make_unique<SimpleCandidateList>();
         
@@ -151,19 +151,23 @@ void SmartPinyinEngine::updateUI() {
     }
 }
 
-void SmartPinyinEngine::commitString(const std::string& str) {
+void SmartPinyinEngine::commitString(int index) {
     auto inputContext = instance_->currentInputContext();
     if (!inputContext) return;
 
-    char* selected = nullptr;
-    pinyin_engine_select_candidate(engine_, 0, &selected);
-    
-    inputContext->commitString(str);
-    reset({});
-
+    // Select candidate by index (commits to user history)
+    char* selected = engine_select_candidate(index);
     if (selected) {
-        pinyin_engine_free_string(selected);
+        // Commit the selected string to the input context
+        inputContext->commitString(std::string(selected));
+        engine_free_string(selected);
+    } else if (index >= 0 && index < static_cast<int>(candidates_.size())) {
+        // Fallback: use cached candidate string if engine call fails
+        inputContext->commitString(candidates_[index]);
     }
+    
+    // Reset state
+    reset({});
 }
 
 FCITX_ADDON_FACTORY(SmartPinyinEngineFactory) {
