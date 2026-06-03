@@ -1,0 +1,30 @@
+# Rust/Cargo build artifacts
+target/
+Cargo.lock
+
+# SQLite database files
+*.db
+*.db-journal
+
+# Log files
+*.log
+*.txt
+
+# Editor directories and files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Backup files
+*.bak
+*.backup
+
+# Temporary files
+*.tmp
+*.temp

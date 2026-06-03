@@ -1,0 +1,18 @@
+[package]
+name = "smart_pinyin_engine"
+version = "0.1.0"
+edition = "2021"
+description = "Smart Pinyin Input Engine with Viterbi decoding"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fst = "0.4"
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+bincode = "1.3"
+libc = "0.2"
+lazy_static = "1.4"
+phf = { version = "0.11", features = ["macros"] }
+dirs = "5.0"
