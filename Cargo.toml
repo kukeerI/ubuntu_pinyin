@@ -7,6 +7,10 @@ description = "Smart Pinyin Input Engine with Viterbi decoding"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "build_dict"
+path = "bin/build_dict.rs"
+
 [dependencies]
 fst = "0.4"
 rusqlite = { version = "0.31", features = ["bundled"] }
@@ -16,3 +20,7 @@ libc = "0.2"
 lazy_static = "1.4"
 phf = { version = "0.11", features = ["macros"] }
 dirs = "5.0"
+toml = "0.8"
+memmap2 = "0.9"
+log = "0.4"
+env_logger = "0.11"

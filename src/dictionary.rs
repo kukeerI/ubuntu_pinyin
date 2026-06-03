@@ -1,8 +1,14 @@
 use fst::{Map, MapBuilder};
+use log::{debug, info, warn, error};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use crate::mmap_loader::{MemoryMappedDict, MmapLoader};
+use crate::fst_loader::{BinaryWordMap, FstDict, SharedFstDict, SharedWordMap};
 
 #[derive(Debug, Clone)]
 pub struct WordEntry {
@@ -11,10 +17,14 @@ pub struct WordEntry {
 }
 
 pub struct SystemDict {
-    fst_map: Map<&'static [u8]>,
+    fst_map: Option<Map<&'static [u8]>>,
     word_data: HashMap<String, WordEntry>,
     pinyin_to_words: HashMap<String, Vec<String>>,
     initial_map: HashMap<char, Vec<String>>,
+    mmap_dict: Arc<RwLock<MemoryMappedDict>>,
+    fst_dict: Option<SharedFstDict>,
+    word_map: Option<SharedWordMap>,
+    lazy_loaded: bool,
 }
 
 lazy_static::lazy_static! {
@@ -78,16 +88,127 @@ lazy_static::lazy_static! {
 
 impl SystemDict {
     pub fn new() -> Self {
+        let start_time = Instant::now();
+        info!("SystemDict::new() - Starting dictionary initialization");
+        
         let mut dict = SystemDict {
-            fst_map: Map::new(),
+            fst_map: None,
             word_data: HashMap::new(),
             pinyin_to_words: HashMap::new(),
             initial_map: HashMap::new(),
+            mmap_dict: Arc::new(RwLock::new(MemoryMappedDict::new())),
+            fst_dict: None,
+            word_map: None,
+            lazy_loaded: false,
         };
         
         dict.load_builtin_dictionary();
-        dict.build_fst_index();
+        dict.try_load_fst_dict();
+        dict.try_load_mmap_dict();
+        dict.lazy_loaded = true;
+        
+        let elapsed = start_time.elapsed();
+        info!("SystemDict::new() - Initialization completed in {:?}", elapsed);
+        debug!("SystemDict::new() - word_data size: {}, pinyin_to_words size: {}", 
+               dict.word_data.len(), dict.pinyin_to_words.len());
+        
         dict
+    }
+    
+    fn try_load_fst_dict(&mut self) {
+        let start_time = Instant::now();
+        info!("SystemDict::try_load_fst_dict() - Searching for FST dictionary");
+        
+        let possible_asset_paths = [
+            "./assets",
+            "/usr/share/smart_pinyin/assets",
+            "/etc/smart_pinyin/assets",
+        ];
+        
+        for asset_dir in possible_asset_paths {
+            let fst_path = Path::new(asset_dir).join("pinyin_dict.fst");
+            let map_path = Path::new(asset_dir).join("pinyin_word_map.bin");
+            
+            if fst_path.exists() && map_path.exists() {
+                info!("SystemDict::try_load_fst_dict() - Found FST files in: {}", asset_dir);
+                
+                // 加载 FST 词典
+                match FstDict::load(fst_path.to_str().unwrap(), None) {
+                    Ok(fst) => {
+                        self.fst_dict = Some(Arc::new(RwLock::new(fst)));
+                        info!("SystemDict::try_load_fst_dict() - FST dictionary loaded: {} entries", 
+                              self.fst_dict.as_ref().unwrap().read().unwrap().len());
+                    }
+                    Err(e) => {
+                        warn!("SystemDict::try_load_fst_dict() - Failed to load FST dict: {}", e);
+                        continue;
+                    }
+                }
+                
+                // 加载词映射
+                match BinaryWordMap::load(map_path.to_str().unwrap()) {
+                    Ok(map) => {
+                        self.word_map = Some(Arc::new(RwLock::new(map)));
+                        info!("SystemDict::try_load_fst_dict() - Word map loaded: {} pinyin entries", 
+                              self.word_map.as_ref().unwrap().read().unwrap().len());
+                    }
+                    Err(e) => {
+                        warn!("SystemDict::try_load_fst_dict() - Failed to load word map: {}", e);
+                        continue;
+                    }
+                }
+                
+                let elapsed = start_time.elapsed();
+                info!("SystemDict::try_load_fst_dict() - FST dictionary loaded in {:?}", elapsed);
+                return;
+            } else {
+                debug!("SystemDict::try_load_fst_dict() - FST files not found in: {}", asset_dir);
+            }
+        }
+        
+        let elapsed = start_time.elapsed();
+        info!("SystemDict::try_load_fst_dict() - No FST dictionary loaded (searched in {:?})", elapsed);
+    }
+    
+    fn try_load_mmap_dict(&mut self) {
+        let start_time = Instant::now();
+        info!("SystemDict::try_load_mmap_dict() - Searching for memory-mapped dictionary");
+        
+        let possible_paths = [
+            "./data/dict.spyd",
+            "/usr/share/smart_pinyin/dict.spyd",
+            "/etc/smart_pinyin/dict.spyd",
+        ];
+        
+        for path in possible_paths {
+            if Path::new(path).exists() {
+                info!("SystemDict::try_load_mmap_dict() - Found dict file: {}", path);
+                
+                let lock_start = Instant::now();
+                let mut mmap_dict = self.mmap_dict.write().unwrap();
+                let lock_elapsed = lock_start.elapsed();
+                debug!("SystemDict::try_load_mmap_dict() - Acquired write lock in {:?}", lock_elapsed);
+                
+                match mmap_dict.load(path) {
+                    Ok(_) => {
+                        let elapsed = start_time.elapsed();
+                        info!("SystemDict::try_load_mmap_dict() - Successfully loaded from {} in {:?}", 
+                              path, elapsed);
+                        return;
+                    }
+                    Err(e) => {
+                        warn!("SystemDict::try_load_mmap_dict() - Failed to load mmap dict from {}: {}", 
+                              path, e);
+                    }
+                }
+            } else {
+                debug!("SystemDict::try_load_mmap_dict() - Dict file not found: {}", path);
+            }
+        }
+        
+        let elapsed = start_time.elapsed();
+        info!("SystemDict::try_load_mmap_dict() - No memory-mapped dictionary loaded (searched in {:?})", 
+              elapsed);
     }
     
     fn load_builtin_dictionary(&mut self) {
@@ -139,6 +260,64 @@ impl SystemDict {
         }
     }
     
+    fn load_corpus_from_file(&mut self) {
+        let possible_paths = [
+            "./data/sample_corpus.txt",
+            "/usr/share/smart_pinyin/corpus.txt",
+            "/etc/smart_pinyin/corpus.txt",
+        ];
+        
+        for path in possible_paths {
+            if Path::new(path).exists() {
+                match fs::read_to_string(path) {
+                    Ok(content) => {
+                        self.parse_corpus_content(&content);
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to load corpus from {}: {}", path, e);
+                    }
+                }
+            }
+        }
+    }
+    
+    fn parse_corpus_content(&mut self, content: &str) {
+        for line in content.lines() {
+            let line = line.trim();
+            
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() >= 3 {
+                let word = parts[0].trim();
+                let pinyin = parts[1].trim().to_lowercase();
+                let freq: u32 = match parts[2].trim().parse() {
+                    Ok(f) => f,
+                    Err(_) => 1,
+                };
+                
+                let existing_entry = self.word_data.get(word);
+                let new_freq = existing_entry.map(|e| e.frequency + freq).unwrap_or(freq);
+                
+                let entry = WordEntry {
+                    text: word.to_string(),
+                    frequency: new_freq,
+                };
+                
+                self.word_data.insert(word.to_string(), entry);
+                
+                let pinyin_str = pinyin.replace(" ", "").replace("'", " ");
+                self.pinyin_to_words
+                    .entry(pinyin_str)
+                    .or_insert_with(Vec::new)
+                    .push(word.to_string());
+            }
+        }
+    }
+    
     fn build_fst_index(&mut self) {
         let mut builder = MapBuilder::memory();
         for (word, entry) in &self.word_data {
@@ -149,17 +328,51 @@ impl SystemDict {
     }
     
     pub fn lookup(&self, pinyin_segment: &str) -> Vec<WordEntry> {
+        let start_time = Instant::now();
+        debug!("SystemDict::lookup() - Starting lookup for '{}'", pinyin_segment);
+        
         let mut results = Vec::new();
         
+        let cache_start = Instant::now();
         if let Some(words) = self.pinyin_to_words.get(pinyin_segment) {
             for word in words {
                 if let Some(entry) = self.word_data.get(word) {
                     results.push(entry.clone());
                 }
             }
+            debug!("SystemDict::lookup() - Cache lookup completed in {:?} - {} results", 
+                   cache_start.elapsed(), results.len());
+        } else {
+            debug!("SystemDict::lookup() - No cache entry for '{}'", pinyin_segment);
         }
         
+        // FST 词典查询（优先使用）
+        let fst_start = Instant::now();
+        let fst_count = self.lookup_fst(pinyin_segment, &mut results);
+        let fst_elapsed = fst_start.elapsed();
+        debug!("SystemDict::lookup() - FST lookup completed in {:?} - {} new results", 
+               fst_elapsed, fst_count);
+        
+        let mmap_start = Instant::now();
+        let mmap_result = self.lookup_mmap(pinyin_segment);
+        let mmap_elapsed = mmap_start.elapsed();
+        let mmap_count = mmap_result.len();
+        
+        for word in mmap_result {
+            if !results.iter().any(|e| e.text == word) {
+                results.push(WordEntry {
+                    text: word,
+                    frequency: 500,
+                });
+            }
+        }
+        debug!("SystemDict::lookup() - Mmap lookup completed in {:?} - {} new results", 
+               mmap_elapsed, mmap_count);
+        
+        let fuzzy_start = Instant::now();
         let matched = self.lookup_by_fuzzy(pinyin_segment);
+        let fuzzy_elapsed = fuzzy_start.elapsed();
+        
         for word in matched {
             if let Some(entry) = self.word_data.get(&word) {
                 if !results.iter().any(|e| e.text == entry.text) {
@@ -167,10 +380,50 @@ impl SystemDict {
                 }
             }
         }
+        debug!("SystemDict::lookup() - Fuzzy lookup completed in {:?} - {} new results", 
+               fuzzy_elapsed, matched.len());
         
+        let sort_start = Instant::now();
         results.sort_by(|a, b| b.frequency.cmp(&a.frequency));
+        let sort_elapsed = sort_start.elapsed();
+        debug!("SystemDict::lookup() - Sort completed in {:?}", sort_elapsed);
+        
+        if results.is_empty() {
+            let demand_start = Instant::now();
+            results = self.lookup_on_demand(pinyin_segment);
+            debug!("SystemDict::lookup() - On-demand lookup completed in {:?} - {} results", 
+                   demand_start.elapsed(), results.len());
+        }
+        
+        let final_count = results.len();
         results.truncate(20);
+        
+        let total_elapsed = start_time.elapsed();
+        debug!("SystemDict::lookup() - Completed in {:?} - {} final results (truncated from {})", 
+               total_elapsed, results.len(), final_count);
+        
         results
+    }
+    
+    fn lookup_fst(&self, pinyin_segment: &str, results: &mut Vec<WordEntry>) -> usize {
+        let mut added = 0;
+        
+        if let Some(ref word_map) = self.word_map {
+            let map = word_map.read().unwrap();
+            let word_entries = map.lookup(pinyin_segment);
+            
+            for (word, weight) in word_entries {
+                if !results.iter().any(|e| e.text == word) {
+                    results.push(WordEntry {
+                        text: word,
+                        frequency: weight,
+                    });
+                    added += 1;
+                }
+            }
+        }
+        
+        added
     }
     
     fn lookup_by_fuzzy(&self, input: &str) -> Vec<String> {
@@ -204,6 +457,84 @@ impl SystemDict {
         }
         
         results.into_iter().collect()
+    }
+    
+    fn lookup_mmap(&self, pinyin_segment: &str) -> Vec<String> {
+        let lock_start = Instant::now();
+        let mmap_dict = self.mmap_dict.read().unwrap();
+        let lock_elapsed = lock_start.elapsed();
+        
+        if lock_elapsed > std::time::Duration::from_millis(10) {
+            warn!("SystemDict::lookup_mmap() - Long read lock acquisition: {:?}", lock_elapsed);
+        } else {
+            debug!("SystemDict::lookup_mmap() - Acquired read lock in {:?}", lock_elapsed);
+        }
+        
+        let result = mmap_dict.lookup(pinyin_segment);
+        debug!("SystemDict::lookup_mmap() - Lookup for '{}' returned {} results", 
+               pinyin_segment, result.len());
+        
+        result
+    }
+    
+    fn lookup_on_demand(&self, pinyin_segment: &str) -> Vec<WordEntry> {
+        let start_time = Instant::now();
+        info!("SystemDict::lookup_on_demand() - Falling back to on-demand file lookup for '{}'", 
+              pinyin_segment);
+        
+        let mut results = Vec::new();
+        let possible_paths = [
+            "./data/dynamic_words.txt",
+            "/usr/share/smart_pinyin/dynamic_words.txt",
+        ];
+        
+        for path in possible_paths {
+            if Path::new(path).exists() {
+                info!("SystemDict::lookup_on_demand() - Reading dynamic words from: {}", path);
+                
+                let read_start = Instant::now();
+                match fs::read_to_string(path) {
+                    Ok(content) => {
+                        let read_elapsed = read_start.elapsed();
+                        debug!("SystemDict::lookup_on_demand() - File read completed in {:?}", read_elapsed);
+                        
+                        for line in content.lines() {
+                            let line = line.trim();
+                            if line.is_empty() || line.starts_with('#') {
+                                continue;
+                            }
+                            
+                            let parts: Vec<&str> = line.split('\t').collect();
+                            if parts.len() >= 2 {
+                                let word = parts[0].trim();
+                                let pinyin = parts[1].trim().to_lowercase();
+                                
+                                if pinyin.contains(pinyin_segment) || pinyin_segment.contains(&pinyin) {
+                                    let freq: u32 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(100);
+                                    results.push(WordEntry {
+                                        text: word.to_string(),
+                                        frequency: freq,
+                                    });
+                                }
+                            }
+                        }
+                        
+                        debug!("SystemDict::lookup_on_demand() - Parsed {} entries from file", results.len());
+                    }
+                    Err(e) => {
+                        warn!("SystemDict::lookup_on_demand() - Failed to read {}: {}", path, e);
+                    }
+                }
+                break;
+            } else {
+                debug!("SystemDict::lookup_on_demand() - Dynamic words file not found: {}", path);
+            }
+        }
+        
+        let elapsed = start_time.elapsed();
+        info!("SystemDict::lookup_on_demand() - Completed in {:?} - {} results", elapsed, results.len());
+        
+        results
     }
     
     pub fn get_word_frequency(&self, word: &str) -> u32 {

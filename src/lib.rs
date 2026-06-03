@@ -1,40 +1,73 @@
 use libc::{c_char, c_int, c_void};
+use log::{debug, info, warn, error};
 use std::ffi::{CStr, CString};
 use std::ptr;
+use std::sync::Once;
 
 mod engine;
 mod dictionary;
 mod viterbi;
 mod user_db;
+mod pinyin;
+mod mmap_loader;
+mod fst_loader;
 
 use engine::{InputContext, PinyinEngine};
 
-lazy_static::lazy_static! {
-    static ref ENGINE: std::sync::Mutex<PinyinEngine> = std::sync::Mutex::new(PinyinEngine::new());
+static LOG_INIT: Once = Once::new();
+
+fn init_logging() {
+    LOG_INIT.call_once(|| {
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+        info!("Smart Pinyin Engine - Logging initialized");
+    });
+}
+
+struct EngineHandle {
+    engine: PinyinEngine,
+    context: InputContext,
 }
 
 #[no_mangle]
 pub extern "C" fn pinyin_engine_create() -> *mut c_void {
-    let engine = Box::new(PinyinEngine::new());
-    Box::into_raw(engine) as *mut c_void
+    init_logging();
+    info!("pinyin_engine_create() - Creating new engine instance");
+    
+    let start_time = std::time::Instant::now();
+    let handle = Box::new(EngineHandle {
+        engine: PinyinEngine::new(),
+        context: InputContext::new(),
+    });
+    let elapsed = start_time.elapsed();
+    
+    info!("pinyin_engine_create() - Engine created successfully in {:?}", elapsed);
+    debug!("pinyin_engine_create() - Engine pointer: {:p}", handle.as_ref());
+    
+    Box::into_raw(handle) as *mut c_void
 }
 
 #[no_mangle]
 pub extern "C" fn pinyin_engine_destroy(engine_ptr: *mut c_void) {
-    if !engine_ptr.is_null() {
-        unsafe {
-            Box::from_raw(engine_ptr as *mut PinyinEngine);
-        }
+    if engine_ptr.is_null() {
+        warn!("pinyin_engine_destroy() - Null engine pointer passed");
+        return;
     }
+    
+    info!("pinyin_engine_destroy() - Destroying engine instance: {:p}", engine_ptr);
+    
+    unsafe {
+        Box::from_raw(engine_ptr as *mut EngineHandle);
+    }
+    
+    info!("pinyin_engine_destroy() - Engine destroyed successfully");
 }
 
 #[no_mangle]
 pub extern "C" fn pinyin_engine_reset(engine_ptr: *mut c_void) {
     if !engine_ptr.is_null() {
         unsafe {
-            let engine = &mut *(engine_ptr as *mut PinyinEngine);
-            let mut ctx = InputContext::new();
-            engine.reset_context(&mut ctx);
+            let handle = &mut *(engine_ptr as *mut EngineHandle);
+            handle.engine.reset_context(&mut handle.context);
         }
     }
 }
@@ -49,17 +82,16 @@ pub extern "C" fn pinyin_engine_process_key(
         return 0;
     }
 
-    let engine = unsafe { &mut *(engine_ptr as *mut PinyinEngine) };
-    let mut ctx = InputContext::new();
+    let handle = unsafe { &mut *(engine_ptr as *mut EngineHandle) };
 
     if is_backspace != 0 {
-        engine.on_backspace(&mut ctx);
+        handle.engine.on_backspace(&mut handle.context);
     } else {
         let c = ch as u8 as char;
-        engine.on_keystroke(&mut ctx, c);
+        handle.engine.on_keystroke(&mut handle.context, c);
     }
 
-    ctx.candidates.len() as c_int
+    handle.context.candidates.len() as c_int
 }
 
 #[no_mangle]
@@ -72,15 +104,14 @@ pub extern "C" fn pinyin_engine_get_candidate(
         return 0;
     }
 
-    let engine = unsafe { &*(engine_ptr as *mut PinyinEngine) };
-    let ctx = InputContext::new();
+    let handle = unsafe { &*(engine_ptr as *mut EngineHandle) };
     let idx = index as usize;
 
-    if idx >= engine.get_candidates(&ctx).len() {
+    if idx >= handle.context.candidates.len() {
         return 0;
     }
 
-    let candidate = &engine.get_candidates(&ctx)[idx];
+    let candidate = &handle.context.candidates[idx];
     let c_str = CString::new(candidate.clone()).unwrap();
     unsafe {
         *out_str = c_str.into_raw();
@@ -99,17 +130,16 @@ pub extern "C" fn pinyin_engine_select_candidate(
         return 0;
     }
 
-    let engine = unsafe { &mut *(engine_ptr as *mut PinyinEngine) };
-    let mut ctx = InputContext::new();
+    let handle = unsafe { &mut *(engine_ptr as *mut EngineHandle) };
     let idx = index as usize;
 
-    if idx >= ctx.candidates.len() {
+    if idx >= handle.context.candidates.len() {
         return 0;
     }
 
-    engine.on_select_candidate(&mut ctx, idx);
+    let selected = handle.context.candidates[idx].clone();
+    handle.engine.on_select_candidate(&mut handle.context, idx);
     
-    let selected = &ctx.candidates[idx];
     let c_str = CString::new(selected.clone()).unwrap();
     unsafe {
         *out_str = c_str.into_raw();
@@ -127,11 +157,10 @@ pub extern "C" fn pinyin_engine_get_preedit(
         return 0;
     }
 
-    let engine = unsafe { &*(engine_ptr as *mut PinyinEngine) };
-    let ctx = InputContext::new();
-    let preedit = engine.get_preedit(&ctx);
+    let handle = unsafe { &*(engine_ptr as *mut EngineHandle) };
+    let preedit = handle.context.preedit_text.clone();
     
-    let c_str = CString::new(preedit).unwrap();
+    let c_str = CString::new(preedit.clone()).unwrap();
     unsafe {
         *out_str = c_str.into_raw();
     }

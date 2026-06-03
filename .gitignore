@@ -8,7 +8,6 @@ Cargo.lock
 
 # Log files
 *.log
-*.txt
 
 # Editor directories and files
 .vscode/
@@ -28,3 +27,31 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.temp
+
+# User configuration
+config.toml
+
+# Large data files (keep sample corpus)
+data/*.txt
+!data/sample_corpus.txt
+
+# Build outputs
+*.so
+*.dll
+*.dylib
+*.o
+*.a
+
+# Fcitx5 plugin build
+fcitx5_smart_pinyin/build/
+fcitx5_smart_pinyin/CMakeCache.txt
+fcitx5_smart_pinyin/CMakeFiles/
+fcitx5_smart_pinyin/Makefile
+fcitx5_smart_pinyin/cmake_install.cmake
+
+# Test outputs
+coverage/
+*.profraw
+
+# Dictionary assets (large static files)
+assets/
